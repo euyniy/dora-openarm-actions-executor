@@ -16,6 +16,7 @@
 
 import argparse
 import asyncio
+from dataclasses import dataclass
 import dora
 import os
 import numpy as np
@@ -131,6 +132,18 @@ class BiquadLowpass:
         return y.astype(np.float32)
 
 
+@dataclass
+class _UpsamplerState:
+    upsampler: HermiteUpsampler | None = None
+    lowpass: BiquadLowpass | None = None
+    dynamic_chunk_hz: float | None = None
+    target_interval_ns: int | None = None
+    target_interval_s: float | None = None
+    t_eval: np.ndarray | None = None
+    interval: int | None = None
+    n_positions: int | None = None
+
+
 async def _main_executor(node, events, arms, use_upsample, use_filter, control_hz):
     def blend(canceled_positions, next_positions):
         n = len(canceled_positions)
@@ -146,15 +159,7 @@ async def _main_executor(node, events, arms, use_upsample, use_filter, control_h
         use_filter = False
 
     canceled_positions = None
-
-    upsampler = None
-    lowpass = None
-    dynamic_chunk_hz = None
-    target_interval_ns = None
-    target_interval_s = None
-    t_eval = None
-    cached_interval = None
-    cached_n_positions = None
+    state = _UpsamplerState()
 
     while True:
         event = await events.get()
@@ -165,36 +170,28 @@ async def _main_executor(node, events, arms, use_upsample, use_filter, control_h
         pos_shape = len(event["value"][0])
         positions = event["value"].values.to_numpy().reshape(n_positions, pos_shape)
 
-        # If chunk parameters changed, the cached state belongs to a prior episode — discard it.
-        if upsampler is not None and (interval != cached_interval or n_positions != cached_n_positions):
-            upsampler = None
-            lowpass = None
-            dynamic_chunk_hz = None
-            target_interval_ns = None
-            target_interval_s = None
-            t_eval = None
-            cached_interval = None
-            cached_n_positions = None
+        # If chunk parameters changed, cached state belongs to a prior episode — discard it.
+        if state.upsampler is not None and (interval != state.interval or n_positions != state.n_positions):
+            state = _UpsamplerState()
             canceled_positions = None
 
         # Initialize upsampler and low-pass filter if needed
-        if use_upsample and upsampler is None:
-            cached_interval = interval
-            cached_n_positions = n_positions
-            dynamic_chunk_hz = 1e9 / interval
-            horizon_sec = (n_positions - 1) / dynamic_chunk_hz
+        if use_upsample and state.upsampler is None:
+            state.interval = interval
+            state.n_positions = n_positions
+            state.dynamic_chunk_hz = 1e9 / interval
+            horizon_sec = (n_positions - 1) / state.dynamic_chunk_hz
 
-            upsampler = HermiteUpsampler(
-                chunk_hz=dynamic_chunk_hz, horizon_sec=horizon_sec
+            state.upsampler = HermiteUpsampler(
+                chunk_hz=state.dynamic_chunk_hz, horizon_sec=horizon_sec
             )
 
-            target_interval_s = 1.0 / float(control_hz)
-            target_interval_ns = int(target_interval_s * 1e9)
-
-            t_eval = np.arange(0.0, horizon_sec + 1e-9, target_interval_s)
+            state.target_interval_s = 1.0 / float(control_hz)
+            state.target_interval_ns = int(state.target_interval_s * 1e9)
+            state.t_eval = np.arange(0.0, horizon_sec + 1e-9, state.target_interval_s)
 
             if use_filter:
-                lowpass = BiquadLowpass(fs=control_hz, fc=cutoff)
+                state.lowpass = BiquadLowpass(fs=control_hz, fc=cutoff)
 
         # blend trajectory
         if canceled_positions is not None:
@@ -204,9 +201,9 @@ async def _main_executor(node, events, arms, use_upsample, use_filter, control_h
 
         # Conditionally upsample
         if use_upsample:
-            loop_positions = upsampler.upsample(positions, t_eval)
-            step_interval_ns = target_interval_ns
-            step_interval_s = target_interval_s
+            loop_positions = state.upsampler.upsample(positions, state.t_eval)
+            step_interval_ns = state.target_interval_ns
+            step_interval_s = state.target_interval_s
         else:
             loop_positions = positions
             step_interval_ns = interval
@@ -217,8 +214,8 @@ async def _main_executor(node, events, arms, use_upsample, use_filter, control_h
 
         for i_step, position in enumerate(loop_positions):
             # Conditionally apply low-pass filter
-            if use_filter and lowpass is not None:
-                position = lowpass.step(position)
+            if use_filter and state.lowpass is not None:
+                position = state.lowpass.step(position)
 
             next_base_time = base_time + step_interval_ns
             sleep_time = next_base_time - time.time_ns()
@@ -232,7 +229,7 @@ async def _main_executor(node, events, arms, use_upsample, use_filter, control_h
             if not events.empty():
                 if use_upsample:
                     consumed_time_s = i_step * step_interval_s
-                    consumed_raw_steps = int(consumed_time_s * dynamic_chunk_hz)
+                    consumed_raw_steps = int(consumed_time_s * state.dynamic_chunk_hz)
                 else:
                     # If not upsampling, i_step corresponds directly to the original steps
                     consumed_raw_steps = i_step
