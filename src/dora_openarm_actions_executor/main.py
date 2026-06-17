@@ -291,8 +291,8 @@ async def _main_dora(node, events, executor_task):
         if event["type"] != "INPUT":
             break
 
-        # Main process
-        await events.put(event)
+        if event["id"] == "actions":
+            await events.put(event)
     executor_task.cancel()
 
 
