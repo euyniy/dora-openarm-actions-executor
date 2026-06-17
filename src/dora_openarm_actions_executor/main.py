@@ -131,7 +131,31 @@ class BiquadLowpass:
         return y.astype(np.float32)
 
 
-async def _main_executor(node, events, arms, use_upsample, use_filter, control_hz):
+async def _get_next_event(action_queue, command_queue):
+    if not command_queue.empty():
+        return "command", command_queue.get_nowait()
+    if not action_queue.empty():
+        return "action", action_queue.get_nowait()
+
+    action_task = asyncio.create_task(action_queue.get())
+    command_task = asyncio.create_task(command_queue.get())
+    done, pending = await asyncio.wait(
+        {action_task, command_task},
+        return_when=asyncio.FIRST_COMPLETED,
+    )
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+
+    if command_task in done:
+        if action_task in done:
+            # Command wins the race; discard the simultaneously arrived action.
+            action_task.result()
+        return "command", command_task.result()
+    return "action", action_task.result()
+
+
+async def _main_executor(node, action_queue, command_queue, arms, use_upsample, use_filter, control_hz):
     def blend(canceled_positions, next_positions):
         n = len(canceled_positions)
         overlapped_positions = next_positions[:n]
@@ -154,8 +178,20 @@ async def _main_executor(node, events, arms, use_upsample, use_filter, control_h
     target_interval_s = None
     t_eval = None
 
+    def reset_state():
+        nonlocal canceled_positions, upsampler, lowpass, dynamic_chunk_hz, target_interval_ns, target_interval_s, t_eval
+        canceled_positions = None
+        upsampler = lowpass = dynamic_chunk_hz = target_interval_ns = target_interval_s = t_eval = None
+        while not action_queue.empty():
+            action_queue.get_nowait()
+        print("actions-executor: refresh — state reset", flush=True)
+
     while True:
-        event = await events.get()
+        event_type, event = await _get_next_event(action_queue, command_queue)
+        if event_type == "command":
+            reset_state()
+            continue
+
         interval = event["metadata"]["interval"]
         # Filter cutoff frequency is 15 Hz by default, which is a common choice for robotic arm control to balance smoothness and responsiveness.
         cutoff = event["metadata"].get("cutoff_hz", 15)
@@ -212,8 +248,13 @@ async def _main_executor(node, events, arms, use_upsample, use_filter, control_h
             base_time = next_base_time
             timestamp = time.time_ns()
 
+            if not command_queue.empty():
+                command_queue.get_nowait()
+                reset_state()
+                break
+
             # If there is a new event, cancel the current event.
-            if not events.empty():
+            if not action_queue.empty():
                 if use_upsample:
                     consumed_time_s = i_step * step_interval_s
                     consumed_raw_steps = int(consumed_time_s * dynamic_chunk_hz)
@@ -269,7 +310,7 @@ async def _main_executor(node, events, arms, use_upsample, use_filter, control_h
                     )
 
 
-async def _main_dora(node, events, executor_task):
+async def _main_dora(node, action_queue, command_queue, executor_task):
     while True:
         if node.is_empty():
             await asyncio.sleep(0.1)
@@ -278,18 +319,24 @@ async def _main_dora(node, events, executor_task):
         if event["type"] != "INPUT":
             break
 
-        # Main process
-        await events.put(event)
+        event_id = event["id"]
+        if event_id == "actions":
+            await action_queue.put(event)
+        elif event_id == "command":
+            while not command_queue.empty():
+                command_queue.get_nowait()
+            command_queue.put_nowait(event)
     executor_task.cancel()
 
 
 async def _main_async(arms, use_upsample, use_filter, control_hz):
     node = dora.Node()
-    events = asyncio.Queue()
+    action_queue = asyncio.Queue()
+    command_queue = asyncio.Queue(maxsize=1)
     executor_task = asyncio.create_task(
-        _main_executor(node, events, arms, use_upsample, use_filter, control_hz)
+        _main_executor(node, action_queue, command_queue, arms, use_upsample, use_filter, control_hz)
     )
-    dora_task = asyncio.create_task(_main_dora(node, events, executor_task))
+    dora_task = asyncio.create_task(_main_dora(node, action_queue, command_queue, executor_task))
 
     try:
         await executor_task
