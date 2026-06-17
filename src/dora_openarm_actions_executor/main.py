@@ -153,6 +153,8 @@ async def _main_executor(node, events, arms, use_upsample, use_filter, control_h
     target_interval_ns = None
     target_interval_s = None
     t_eval = None
+    cached_interval = None
+    cached_n_positions = None
 
     while True:
         event = await events.get()
@@ -163,8 +165,22 @@ async def _main_executor(node, events, arms, use_upsample, use_filter, control_h
         pos_shape = len(event["value"][0])
         positions = event["value"].values.to_numpy().reshape(n_positions, pos_shape)
 
+        # If chunk parameters changed, the cached state belongs to a prior episode — discard it.
+        if upsampler is not None and (interval != cached_interval or n_positions != cached_n_positions):
+            upsampler = None
+            lowpass = None
+            dynamic_chunk_hz = None
+            target_interval_ns = None
+            target_interval_s = None
+            t_eval = None
+            cached_interval = None
+            cached_n_positions = None
+            canceled_positions = None
+
         # Initialize upsampler and low-pass filter if needed
         if use_upsample and upsampler is None:
+            cached_interval = interval
+            cached_n_positions = n_positions
             dynamic_chunk_hz = 1e9 / interval
             horizon_sec = (n_positions - 1) / dynamic_chunk_hz
 
